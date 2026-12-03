@@ -1,0 +1,514 @@
+name: Nrfr-build
+
+# GitHub Actions 云端 runner 自动构建（ubuntu-latest）
+on:
+  workflow_dispatch:             # 手动执行
+    inputs:
+      force:
+        description: 忽略变更过滤，强制重建
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".build-state/**"
+      - "README.md"
+  schedule:
+    - cron: "0 3 * * *"          # 每日探活，由“25天周期闸门”判定是否真正构建
+
+permissions:
+  contents: write                # 回写状态文件
+
+concurrency:
+  group: Nrfr-build
+  cancel-in-progress: false
+
+env:
+  PROJECT_NAME: Nrfr
+  UPSTREAM_REPO: https://github.com/Ackites/Nrfr.git
+  UPSTREAM_BRANCH: master
+  RELEASE_REPO: nwskj/apk
+  WORK_ROOT: build
+  BUILD_INTERVAL_DAYS: "25"
+  ANDROID_COMPILE_SDK: "34"
+  ANDROID_BUILD_TOOLS: "34.0.0"
+  GRADLE_VERSION: "8.9"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+
+      - name: 检出目标仓库（状态文件）
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: 环境诊断
+        run: |
+          set -e
+          echo "===== [环境信息] ====="
+          date "+%F %T %Z"; uname -a; echo "CPU: $(nproc)"
+          echo "===== [磁盘] ====="; df -h / | tail -1
+          echo "===== [内存] ====="; free -h
+          echo "===== [系统] ====="; . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown} / kernel $(uname -r)"
+          echo "===== [工具] ====="; java -version 2>&1 | head -1 || true; python3 --version || true
+          echo "===== [SDK] ====="; echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          mkdir -p "$WORK_ROOT/state" "$WORK_ROOT/logs"
+
+      - name: 闸门（手动 / 每25天）+ 变更过滤
+        id: gate
+        run: |
+          set -e
+          STATE="repo/.build-state/${PROJECT_NAME}.json"
+          mkdir -p "$WORK_ROOT/state"
+          if [ -f "$STATE" ]; then cp "$STATE" "$WORK_ROOT/state/prev.json"; fi
+          UP_SHA=$(git ls-remote "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          echo "[变更过滤] 上游 HEAD=$UP_SHA"
+          PREV_SHA=""; PREV_TS=""
+          if [ -f "$WORK_ROOT/state/prev.json" ]; then
+            PREV_SHA=$(python3 -c "import json;print(json.load(open('$WORK_ROOT/state/prev.json')).get('sha',''))")
+            PREV_TS=$(python3 -c "import json;print(json.load(open('$WORK_ROOT/state/prev.json')).get('last_run',''))")
+          fi
+          echo "[变更过滤] 上次构建 sha=${PREV_SHA:-none} 时间=${PREV_TS:-none}"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          echo "up_sha=$UP_SHA" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "[闸门] 手动触发，跳过 25 天周期限制"
+            if [ "${{ inputs.force }}" = "true" ]; then
+              echo "[闸门] force=true，忽略变更过滤"
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            elif [ "$UP_SHA" = "$PREV_SHA" ]; then
+              echo "[变更过滤] 源码无改动，跳过重复构建（如需强建请勾选 force）"
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            if [ -f "$WORK_ROOT/state/prev.json" ]; then
+              DAYS=$(python3 -c "import datetime,json;ts=json.load(open('$WORK_ROOT/state/prev.json')).get('last_run') or '';print((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(ts.replace('Z','+00:00'))).days if ts else 999)")
+            else
+              DAYS=999
+            fi
+            echo "[闸门] 距上次执行 ${DAYS} 天（阈值 ${BUILD_INTERVAL_DAYS} 天）"
+            if [ "$DAYS" -lt "$BUILD_INTERVAL_DAYS" ]; then
+              echo "[闸门] 未到周期，跳过"; echo "run=false" >> "$GITHUB_OUTPUT"; echo "changed=false" >> "$GITHUB_OUTPUT"
+            elif [ "$UP_SHA" = "$PREV_SHA" ]; then
+              echo "[变更过滤] 源码无改动，跳过重复构建"; echo "changed=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: 设置 JDK 17
+        if: steps.gate.outputs.changed == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 安装 Gradle（上游无 gradlew 脚本，需独立安装 8.9）
+        if: steps.gate.outputs.changed == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+
+      - name: 准备 Android SDK 组件
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}" 2>&1 | tail -3
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}" >> "$GITHUB_PATH"
+      - name: Gradle 缓存
+        if: steps.gate.outputs.changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ env.PROJECT_NAME }}-gradle-${{ steps.gate.outputs.up_sha }}
+          restore-keys: |
+            ${{ env.PROJECT_NAME }}-gradle-
+
+
+      - name: 拉取上游源码（最新稳定分支 + 最新 tag 定版本）
+        id: src
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          SRC="$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME"
+          rm -rf "$SRC"; mkdir -p "$WORK_ROOT/$PROJECT_NAME"
+          for i in 1 2 3; do
+            git clone --branch "$UPSTREAM_BRANCH" --single-branch "$UPSTREAM_REPO" "$SRC" 2>&1 | tail -2 && break
+            echo "[重试 $i/3] 上游拉取失败，10s 后重试"; rm -rf "$SRC"; sleep 10
+          done
+          test -d "$SRC/.git" || { echo "[致命] 上游源码拉取失败"; exit 1; }
+          cd "$SRC"
+          VERSION=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -z "$VERSION" ]; then
+            VERSION=$(grep -oP "versionName\s*=\s*\"\K[^\"]+" app/build.gradle.kts | head -1)
+            echo "[VERSION] 上游无 tag，回退 build.gradle.kts versionName=$VERSION"
+          else
+            echo "[VERSION] 上游最新 tag=$VERSION"
+          fi
+          VERSION="${VERSION#v}"
+          [ -z "$VERSION" ] && { echo "[VERSION] 取值失败"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "SRC_DIR=$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME" >> "$GITHUB_OUTPUT"
+          echo "OUT_DIR=$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME-$VERSION" >> "$GITHUB_OUTPUT"
+          echo "[动态变量] 输出目录=$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME-$VERSION"
+
+      - name: 应用 Android 7 兼容补丁
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          SRC="${{ steps.src.outputs.SRC_DIR }}"
+          cd "$SRC"
+          mkdir -p app/src/main/aidl/com/android/internal/telephony app/src/main/aidl/android/os
+
+          # 1) 载入 Android 7（API 24）兼容实现：CarrierConfigManager 全反射 + 自建 AIDL 桩
+          echo "cGFja2FnZSBjb20uZ2l0aHViLm5yZnIubWFuYWdlcgoKaW1wb3J0IGFuZHJvaWQuY29udGVudC5Db250ZXh0CmltcG9ydCBhbmRyb2lkLm9zLkJ1aWxkCmltcG9ydCBhbmRyb2lkLm9zLklCaW5kZXIKaW1wb3J0IGFuZHJvaWQub3MuUGVyc2lzdGFibGVCdW5kbGUKaW1wb3J0IGFuZHJvaWQudGVsZXBob255LkNhcnJpZXJDb25maWdNYW5hZ2VyCmltcG9ydCBhbmRyb2lkLnRlbGVwaG9ueS5TdWJzY3JpcHRpb25NYW5hZ2VyCmltcG9ydCBhbmRyb2lkLnRlbGVwaG9ueS5UZWxlcGhvbnlNYW5hZ2VyCmltcG9ydCBjb20uYW5kcm9pZC5pbnRlcm5hbC50ZWxlcGhvbnkuSUNhcnJpZXJDb25maWdMb2FkZXIKaW1wb3J0IGNvbS5naXRodWIubnJmci5tb2RlbC5TaW1DYXJkSW5mbwppbXBvcnQgcmlra2Euc2hpenVrdS5TaGl6dWt1QmluZGVyV3JhcHBlcgoKb2JqZWN0IENhcnJpZXJDb25maWdNYW5hZ2VyIHsKICAgIHByaXZhdGUgY29uc3QgdmFsIENBTExFUl9QQUNLQUdFID0gImNvbS5naXRodWIubnJmciIKICAgIHByaXZhdGUgY29uc3QgdmFsIENBUlJJRVJfQ09ORklHX1NFUlZJQ0UgPSAiY2Fycmllcl9jb25maWciCgogICAgLyoqIEFuZHJvaWQgMTEgKEFQSSAzMCkg6LW3IElDYXJyaWVyQ29uZmlnTG9hZGVyIOaJjeaPkOS+myBvdmVycmlkZUNvbmZpZyhzdWJJZCwgYnVuZGxlLCBwZXJzaXN0KSAqLwogICAgdmFsIGNhbldyaXRlOiBCb29sZWFuIGdldCgpID0gQnVpbGQuVkVSU0lPTi5TREtfSU5UID49IEJ1aWxkLlZFUlNJT05fQ09ERVMuUgoKICAgIGZ1biBnZXRTaW1DYXJkcyhjb250ZXh0OiBDb250ZXh0KTogTGlzdDxTaW1DYXJkSW5mbz4gewogICAgICAgIHZhbCBzaW1DYXJkcyA9IG11dGFibGVMaXN0T2Y8U2ltQ2FyZEluZm8+KCkKICAgICAgICB2YWwgc3ViSWRzID0gZ2V0QWN0aXZlU3ViSWRzKGNvbnRleHQpLnRha2UoMikKICAgICAgICBzdWJJZHMuZm9yRWFjaEluZGV4ZWQgeyBpbmRleCwgc3ViSWQgLT4KICAgICAgICAgICAgdmFsIGNvbmZpZyA9IGdldEN1cnJlbnRDb25maWcoY29udGV4dCwgc3ViSWQpCiAgICAgICAgICAgIHNpbUNhcmRzLmFkZChTaW1DYXJkSW5mbyhpbmRleCArIDEsIHN1YklkLCBnZXRDYXJyaWVyTmFtZUJ5U3ViSWQoY29udGV4dCwgc3ViSWQpLCBjb25maWcpKQogICAgICAgIH0KICAgICAgICByZXR1cm4gc2ltQ2FyZHMKICAgIH0KCiAgICAvKiog6K+75Y+W5b2T5YmN55Sf5pWI55qEIHN1YklkIOWIl+ihqO+8m+WFrOW8gCBBUEkg5LyY5YWI77yM5Y+W5LiN5Yiw5pe25Y+N5bCE5pen5o6l5Y+j5YWc5bqVICovCiAgICBwcml2YXRlIGZ1biBnZXRBY3RpdmVTdWJJZHMoY29udGV4dDogQ29udGV4dCk6IExpc3Q8SW50PiB7CiAgICAgICAgdHJ5IHsKICAgICAgICAgICAgdmFsIHNtID0gY29udGV4dC5nZXRTeXN0ZW1TZXJ2aWNlKENvbnRleHQuVEVMRVBIT05ZX1NVQlNDUklQVElPTl9TRVJWSUNFKSBhcz8gU3Vic2NyaXB0aW9uTWFuYWdlcgogICAgICAgICAgICB2YWwgbGlzdCA9IHNtPy5hY3RpdmVTdWJzY3JpcHRpb25JbmZvTGlzdAogICAgICAgICAgICBpZiAoIWxpc3QuaXNOdWxsT3JFbXB0eSgpKSB7CiAgICAgICAgICAgICAgICByZXR1cm4gbGlzdC5tYXBOb3ROdWxsIHsgaXQuc3Vic2NyaXB0aW9uSWQgfQogICAgICAgICAgICB9CiAgICAgICAgfSBjYXRjaCAoXzogVGhyb3dhYmxlKSB7CiAgICAgICAgfQogICAgICAgIHZhbCBpZHMgPSBtdXRhYmxlTGlzdE9mPEludD4oKQogICAgICAgIGZvciAoaW5kZXggaW4gMC4uMSkgewogICAgICAgICAgICB0cnkgewogICAgICAgICAgICAgICAgdmFsIHN1YklkcyA9IFN1YnNjcmlwdGlvbk1hbmFnZXI6OmNsYXNzLmphdmEKICAgICAgICAgICAgICAgICAgICAuZ2V0TWV0aG9kKCJnZXRTdWJJZCIsIEludDo6Y2xhc3MuamF2YVByaW1pdGl2ZVR5cGUpCiAgICAgICAgICAgICAgICAgICAgLmludm9rZShudWxsLCBpbmRleCkgYXM/IEludEFycmF5CiAgICAgICAgICAgICAgICBzdWJJZHM/LmZpcnN0T3JOdWxsKCk/LmxldCB7IGlkcy5hZGQoaXQpIH0KICAgICAgICAgICAgfSBjYXRjaCAoXzogVGhyb3dhYmxlKSB7CiAgICAgICAgICAgICAgICBicmVhawogICAgICAgICAgICB9CiAgICAgICAgfQogICAgICAgIHJldHVybiBpZHMKICAgIH0KCiAgICAvKioKICAgICAqIOiOt+WPliBjYXJyaWVyX2NvbmZpZyDmnI3liqEgQmluZGVy44CCCiAgICAgKiDlhajpg6jkvb/nlKjlj43lsITvvJpBbmRyb2lkIDcvOC85IOS4iuS4jeWtmOWcqCBUZWxlcGhvbnlGcmFtZXdvcmtJbml0aWFsaXplciDnsbvvvIwKICAgICAqIOebtOaOpeW8leeUqOS8muWcqOS9jueJiOacrOexu+WKoOi9vemYtuauteaKmyBOb0NsYXNzRGVmRm91bmRFcnJvcuOAggogICAgICovCiAgICBwcml2YXRlIGZ1biBnZXRDYXJyaWVyQ29uZmlnQmluZGVyKCk6IElCaW5kZXI/IHsKICAgICAgICB0cnkgewogICAgICAgICAgICB2YWwgY2xzID0gQ2xhc3MuZm9yTmFtZSgiYW5kcm9pZC50ZWxlcGhvbnkuVGVsZXBob255RnJhbWV3b3JrSW5pdGlhbGl6ZXIiKQogICAgICAgICAgICB2YWwgbWdyID0gY2xzLmdldE1ldGhvZCgiZ2V0VGVsZXBob255U2VydmljZU1hbmFnZXIiKS5pbnZva2UobnVsbCkgPzogdGhyb3cgSWxsZWdhbFN0YXRlRXhjZXB0aW9uKCkKICAgICAgICAgICAgdmFsIHJlZ2lzdGVyZXIgPSBtZ3IuamF2YUNsYXNzLmdldE1ldGhvZCgiZ2V0Q2FycmllckNvbmZpZ1NlcnZpY2VSZWdpc3RlcmVyIikuaW52b2tlKG1ncikKICAgICAgICAgICAgICAgID86IHRocm93IElsbGVnYWxTdGF0ZUV4Y2VwdGlvbigpCiAgICAgICAgICAgIHZhbCBiaW5kZXIgPSByZWdpc3RlcmVyLmphdmFDbGFzcy5nZXRNZXRob2QoImdldCIpLmludm9rZShyZWdpc3RlcmVyKQogICAgICAgICAgICBpZiAoYmluZGVyICE9IG51bGwpIHJldHVybiBiaW5kZXIgYXMgSUJpbmRlcgogICAgICAgIH0gY2F0Y2ggKF86IFRocm93YWJsZSkgewogICAgICAgICAgICAvLyDkvY7niYjmnKzml6Dor6XnsbvvvIzlm57pgIAgU2VydmljZU1hbmFnZXIKICAgICAgICB9CiAgICAgICAgcmV0dXJuIHRyeSB7CiAgICAgICAgICAgIHZhbCBzbSA9IENsYXNzLmZvck5hbWUoImFuZHJvaWQub3MuU2VydmljZU1hbmFnZXIiKQogICAgICAgICAgICBzbS5nZXRNZXRob2QoImdldFNlcnZpY2UiLCBTdHJpbmc6OmNsYXNzLmphdmEpLmludm9rZShudWxsLCBDQVJSSUVSX0NPTkZJR19TRVJWSUNFKSBhcz8gSUJpbmRlcgogICAgICAgIH0gY2F0Y2ggKF86IFRocm93YWJsZSkgewogICAgICAgICAgICBudWxsCiAgICAgICAgfQogICAgfQoKICAgIHByaXZhdGUgZnVuIGxvYWRlcigpOiBJQ2FycmllckNvbmZpZ0xvYWRlcj8gewogICAgICAgIHZhbCBiaW5kZXIgPSBnZXRDYXJyaWVyQ29uZmlnQmluZGVyKCkgPzogcmV0dXJuIG51bGwKICAgICAgICByZXR1cm4gSUNhcnJpZXJDb25maWdMb2FkZXIuU3R1Yi5hc0ludGVyZmFjZShTaGl6dWt1QmluZGVyV3JhcHBlcihiaW5kZXIpKQogICAgfQoKICAgIC8qKiBBbmRyb2lkIDExIOWPiuS7peS4iui1sOmakOiXj+aOpeWPo++8m+abtOS9jueJiOacrOi1sOWFrOW8gCBBUEnvvIzpgb/lhY3ml6fns7vnu58gQUlETCDkuovliqHnoIHkuI3ljLnphY0gKi8KICAgIHByaXZhdGUgZnVuIHJlYWRDb25maWcoY29udGV4dDogQ29udGV4dCwgc3ViSWQ6IEludCk6IFBlcnNpc3RhYmxlQnVuZGxlPyB7CiAgICAgICAgaWYgKEJ1aWxkLlZFUlNJT04uU0RLX0lOVCA+PSBCdWlsZC5WRVJTSU9OX0NPREVTLlIpIHsKICAgICAgICAgICAgdHJ5IHsKICAgICAgICAgICAgICAgIGxvYWRlcigpPy5nZXRDb25maWdGb3JTdWJJZChzdWJJZCwgQ0FMTEVSX1BBQ0tBR0UpPy5sZXQgeyByZXR1cm4gaXQgfQogICAgICAgICAgICB9IGNhdGNoIChfOiBUaHJvd2FibGUpIHsKICAgICAgICAgICAgICAgIC8vIOWFnOW6lei1sOWFrOW8gCBBUEkKICAgICAgICAgICAgfQogICAgICAgIH0KICAgICAgICByZXR1cm4gdHJ5IHsKICAgICAgICAgICAgdmFsIGNjbSA9IGNvbnRleHQuZ2V0U3lzdGVtU2VydmljZShDb250ZXh0LkNBUlJJRVJfQ09ORklHX1NFUlZJQ0UpIGFzPyBDYXJyaWVyQ29uZmlnTWFuYWdlcgogICAgICAgICAgICAgICAgPzogcmV0dXJuIG51bGwKICAgICAgICAgICAgQ2FycmllckNvbmZpZ01hbmFnZXI6OmNsYXNzLmphdmEKICAgICAgICAgICAgICAgIC5nZXRNZXRob2QoImdldENvbmZpZ0ZvclN1YklkIiwgSW50OjpjbGFzcy5qYXZhUHJpbWl0aXZlVHlwZSkKICAgICAgICAgICAgICAgIC5pbnZva2UoY2NtLCBzdWJJZCkgYXM/IFBlcnNpc3RhYmxlQnVuZGxlCiAgICAgICAgfSBjYXRjaCAoXzogVGhyb3dhYmxlKSB7CiAgICAgICAgICAgIG51bGwKICAgICAgICB9CiAgICB9CgogICAgcHJpdmF0ZSBmdW4gZ2V0Q3VycmVudENvbmZpZyhjb250ZXh0OiBDb250ZXh0LCBzdWJJZDogSW50KTogTWFwPFN0cmluZywgU3RyaW5nPiB7CiAgICAgICAgcmV0dXJuIHRyeSB7CiAgICAgICAgICAgIHZhbCBjb25maWcgPSByZWFkQ29uZmlnKGNvbnRleHQsIHN1YklkKSA/OiByZXR1cm4gZW1wdHlNYXAoKQogICAgICAgICAgICB2YWwgcmVzdWx0ID0gbXV0YWJsZU1hcE9mPFN0cmluZywgU3RyaW5nPigpCgogICAgICAgICAgICAvLyDojrflj5blm73lrrbnoIHphY3nva4KICAgICAgICAgICAgY29uZmlnLmdldFN0cmluZyhDYXJyaWVyQ29uZmlnTWFuYWdlci5LRVlfU0lNX0NPVU5UUllfSVNPX09WRVJSSURFX1NUUklORyk/LmxldCB7CiAgICAgICAgICAgICAgICByZXN1bHRbIuWbveWutueggSJdID0gaXQKICAgICAgICAgICAgfQoKICAgICAgICAgICAgLy8g6I635Y+W6L+Q6JCl5ZWG5ZCN56ew6YWN572uCiAgICAgICAgICAgIGlmIChjb25maWcuZ2V0Qm9vbGVhbihDYXJyaWVyQ29uZmlnTWFuYWdlci5LRVlfQ0FSUklFUl9OQU1FX09WRVJSSURFX0JPT0wsIGZhbHNlKSkgewogICAgICAgICAgICAgICAgY29uZmlnLmdldFN0cmluZyhDYXJyaWVyQ29uZmlnTWFuYWdlci5LRVlfQ0FSUklFUl9OQU1FX1NUUklORyk/LmxldCB7CiAgICAgICAgICAgICAgICAgICAgcmVzdWx0WyLov5DokKXllYblkI3np7AiXSA9IGl0CiAgICAgICAgICAgICAgICB9CiAgICAgICAgICAgIH0KCiAgICAgICAgICAgIHJlc3VsdAogICAgICAgIH0gY2F0Y2ggKGU6IEV4Y2VwdGlvbikgewogICAgICAgICAgICBlbXB0eU1hcCgpCiAgICAgICAgfQogICAgfQoKICAgIHByaXZhdGUgZnVuIGdldENhcnJpZXJOYW1lQnlTdWJJZChjb250ZXh0OiBDb250ZXh0LCBzdWJJZDogSW50KTogU3RyaW5nIHsKICAgICAgICB2YWwgdGVsZXBob255TWFuYWdlciA9IGNvbnRleHQuZ2V0U3lzdGVtU2VydmljZShDb250ZXh0LlRFTEVQSE9OWV9TRVJWSUNFKSBhcz8gVGVsZXBob255TWFuYWdlcgogICAgICAgICAgICA/OiByZXR1cm4gIiIKCiAgICAgICAgcmV0dXJuIHRyeSB7CiAgICAgICAgICAgIC8vIGNyZWF0ZUZvclN1YnNjcmlwdGlvbklkIOWcqCBBbmRyb2lkIDcg6LW35Y2z5Y+v55So77yM6YG/5YWN6auY54mI5pys5omN5pyJ55qE6YeN6L29CiAgICAgICAgICAgIHZhbCBjcmVhdGVGb3JTdWJzY3JpcHRpb25JZCA9IFRlbGVwaG9ueU1hbmFnZXI6OmNsYXNzLmphdmEuZ2V0TWV0aG9kKAogICAgICAgICAgICAgICAgImNyZWF0ZUZvclN1YnNjcmlwdGlvbklkIiwKICAgICAgICAgICAgICAgIEludDo6Y2xhc3MuamF2YVByaW1pdGl2ZVR5cGUKICAgICAgICAgICAgKQogICAgICAgICAgICB2YWwgc3ViVGVsZXBob255TWFuYWdlciA9IGNyZWF0ZUZvclN1YnNjcmlwdGlvbklkLmludm9rZSh0ZWxlcGhvbnlNYW5hZ2VyLCBzdWJJZCkgYXMgVGVsZXBob255TWFuYWdlcgogICAgICAgICAgICBzdWJUZWxlcGhvbnlNYW5hZ2VyLm5ldHdvcmtPcGVyYXRvck5hbWUKICAgICAgICB9IGNhdGNoIChlOiBFeGNlcHRpb24pIHsKICAgICAgICAgICAgdGVsZXBob255TWFuYWdlci5uZXR3b3JrT3BlcmF0b3JOYW1lCiAgICAgICAgfQogICAgfQoKICAgIGZ1biBzZXRDYXJyaWVyQ29uZmlnKHN1YklkOiBJbnQsIGNvdW50cnlDb2RlOiBTdHJpbmc/LCBjYXJyaWVyTmFtZTogU3RyaW5nPyA9IG51bGwpIHsKICAgICAgICByZXF1aXJlV3JpdGFibGUoKQogICAgICAgIHZhbCBidW5kbGUgPSBQZXJzaXN0YWJsZUJ1bmRsZSgpCgogICAgICAgIC8vIOiuvue9ruWbveWutueggQogICAgICAgIGlmICghY291bnRyeUNvZGUuaXNOdWxsT3JFbXB0eSgpICYmIGNvdW50cnlDb2RlLmxlbmd0aCA9PSAyKSB7CiAgICAgICAgICAgIGJ1bmRsZS5wdXRTdHJpbmcoCiAgICAgICAgICAgICAgICBDYXJyaWVyQ29uZmlnTWFuYWdlci5LRVlfU0lNX0NPVU5UUllfSVNPX09WRVJSSURFX1NUUklORywKICAgICAgICAgICAgICAgIGNvdW50cnlDb2RlLmxvd2VyY2FzZSgpCiAgICAgICAgICAgICkKICAgICAgICB9CgogICAgICAgIC8vIOiuvue9rui/kOiQpeWVhuWQjeensAogICAgICAgIGlmICghY2Fycmllck5hbWUuaXNOdWxsT3JFbXB0eSgpKSB7CiAgICAgICAgICAgIGJ1bmRsZS5wdXRCb29sZWFuKENhcnJpZXJDb25maWdNYW5hZ2VyLktFWV9DQVJSSUVSX05BTUVfT1ZFUlJJREVfQk9PTCwgdHJ1ZSkKICAgICAgICAgICAgYnVuZGxlLnB1dFN0cmluZyhDYXJyaWVyQ29uZmlnTWFuYWdlci5LRVlfQ0FSUklFUl9OQU1FX1NUUklORywgY2Fycmllck5hbWUpCiAgICAgICAgfQoKICAgICAgICBvdmVycmlkZUNhcnJpZXJDb25maWcoc3ViSWQsIGJ1bmRsZSkKICAgIH0KCiAgICBmdW4gcmVzZXRDYXJyaWVyQ29uZmlnKHN1YklkOiBJbnQpIHsKICAgICAgICByZXF1aXJlV3JpdGFibGUoKQogICAgICAgIG92ZXJyaWRlQ2FycmllckNvbmZpZyhzdWJJZCwgbnVsbCkKICAgIH0KCiAgICBwcml2YXRlIGZ1biByZXF1aXJlV3JpdGFibGUoKSB7CiAgICAgICAgaWYgKCFjYW5Xcml0ZSkgewogICAgICAgICAgICB0aHJvdyBVbnN1cHBvcnRlZE9wZXJhdGlvbkV4Y2VwdGlvbigKICAgICAgICAgICAgICAgICLlvZPliY3ns7vnu58gQW5kcm9pZCAke0J1aWxkLlZFUlNJT04uUkVMRUFTRX0g5LiN5pSv5oyB5YaZ5YWl6L+Q6JCl5ZWG6YWN572u77yM6ZyAIEFuZHJvaWQgMTEg5Y+K5Lul5LiK77yM5b2T5YmN5LuF5Y+v5p+l55yLIgogICAgICAgICAgICApCiAgICAgICAgfQogICAgfQoKICAgIHByaXZhdGUgZnVuIG92ZXJyaWRlQ2FycmllckNvbmZpZyhzdWJJZDogSW50LCBidW5kbGU6IFBlcnNpc3RhYmxlQnVuZGxlPykgewogICAgICAgIHZhbCBsID0gbG9hZGVyKCkgPzogdGhyb3cgSWxsZWdhbFN0YXRlRXhjZXB0aW9uKCLml6Dms5Xov57mjqUgY2Fycmllcl9jb25maWcg5pyN5Yqh77yM6K+356Gu6K6kIFNoaXp1a3Ug5bey6L+Q6KGMIikKICAgICAgICBsLm92ZXJyaWRlQ29uZmlnKHN1YklkLCBidW5kbGUsIHRydWUpCiAgICB9Cn0K" | base64 -d > app/src/main/java/com/github/nrfr/manager/CarrierConfigManager.kt
+          echo "Ly8g5pys5ZywIEFJREwg5qGp77ya5LuF55So5LqO57yW6K+R77yM6L+Q6KGM5pe26YCa6L+HIFNoaXp1a3Ug6LCD55So57O757ufIGNhcnJpZXJfY29uZmlnIOacjeWKoQovLyDmlrnms5Xpobrluo/kuI4gQU9TUCBBbmRyb2lkIDExKyDnmoQgSUNhcnJpZXJDb25maWdMb2FkZXIg5LiA6Ie077yM5L+d6K+B5LqL5Yqh56CB5Yy56YWNCnBhY2thZ2UgY29tLmFuZHJvaWQuaW50ZXJuYWwudGVsZXBob255OwoKaW1wb3J0IGFuZHJvaWQub3MuUGVyc2lzdGFibGVCdW5kbGU7CgppbnRlcmZhY2UgSUNhcnJpZXJDb25maWdMb2FkZXIgewogICAgUGVyc2lzdGFibGVCdW5kbGUgZ2V0Q29uZmlnRm9yU3ViSWQoaW50IHN1YklkLCBTdHJpbmcgY2FsbGluZ1BhY2thZ2UpOwogICAgUGVyc2lzdGFibGVCdW5kbGUgZ2V0Q29uZmlnRm9yU3ViSWRXaXRoRmVhdHVyZShpbnQgc3ViSWQsIFN0cmluZyBjYWxsaW5nUGFja2FnZSwgU3RyaW5nIGNhbGxpbmdGZWF0dXJlSWQpOwogICAgdm9pZCBvdmVycmlkZUNvbmZpZyhpbnQgc3ViSWQsIGluIFBlcnNpc3RhYmxlQnVuZGxlIG92ZXJyaWRlcywgYm9vbGVhbiBwZXJzaXN0ZW50KTsKICAgIHZvaWQgbm90aWZ5Q29uZmlnQ2hhbmdlZEZvclN1YklkKGludCBzdWJJZCk7CiAgICB2b2lkIHVwZGF0ZUNvbmZpZ0ZvclBob25lSWQoaW50IHBob25lSWQsIFN0cmluZyBzaW1TdGF0ZSk7CiAgICBTdHJpbmcgZ2V0RGVmYXVsdENhcnJpZXJTZXJ2aWNlUGFja2FnZU5hbWUoKTsKfQo=" | base64 -d > app/src/main/aidl/com/android/internal/telephony/ICarrierConfigLoader.aidl
+          echo "cGFja2FnZSBhbmRyb2lkLm9zOwoKcGFyY2VsYWJsZSBQZXJzaXN0YWJsZUJ1bmRsZTsK" | base64 -d > app/src/main/aidl/android/os/PersistableBundle.aidl
+
+          # 2) minSdk 26 -> 24，开启 AIDL 编译，关闭 release 关键 lint（lint-gradle 依赖易受网络影响）
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("app/build.gradle.kts")
+          s = p.read_text(encoding="utf-8")
+          s = re.sub(r"minSdk\s*=\s*26", "minSdk = 24", s)
+          if "aidl = true" not in s:
+              s = s.replace("buildFeatures {", "buildFeatures {\n        aidl = true", 1)
+          if "checkReleaseBuilds" not in s:
+              s = s.replace("    buildFeatures {", "    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n    buildFeatures {", 1)
+          p.write_text(s, encoding="utf-8")
+          print("[补丁] build.gradle.kts minSdk=24 / aidl=true / lint off")
+          PY
+
+          # 3) HiddenApiBypass 仅 Android 9+ 生效，低版本直接跳过，避免启动崩溃
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("app/src/main/java/com/github/nrfr/MainActivity.kt")
+          s = p.read_text(encoding="utf-8")
+          old = '''        HiddenApiBypass.addHiddenApiExemptions("L")
+                  HiddenApiBypass.addHiddenApiExemptions("I")'''
+          new = '''        // HiddenApiBypass 仅 Android 9+ 生效，低版本直接跳过
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      runCatching {
+                          HiddenApiBypass.addHiddenApiExemptions("L")
+                          HiddenApiBypass.addHiddenApiExemptions("I")
+                      }
+                  }'''
+          if old in s:
+              s = s.replace(old, new, 1)
+          if "import android.os.Build" not in s:
+              s = s.replace("import android.os.Bundle", "import android.os.Build\nimport android.os.Bundle", 1)
+          p.write_text(s, encoding="utf-8")
+          print("[补丁] MainActivity HiddenApiBypass 版本守卫")
+          PY
+
+          # 4) 补丁自检
+          grep -q "minSdk = 24" app/build.gradle.kts || { echo "[补丁] minSdk 未生效"; exit 1; }
+          grep -q "aidl = true" app/build.gradle.kts || { echo "[补丁] aidl 未生效"; exit 1; }
+          grep -q "SDK_INT >= Build.VERSION_CODES.P" app/src/main/java/com/github/nrfr/MainActivity.kt || { echo "[补丁] MainActivity 未生效"; exit 1; }
+          test -f app/src/main/aidl/com/android/internal/telephony/ICarrierConfigLoader.aidl || { echo "[补丁] AIDL 桩缺失"; exit 1; }
+          echo "[补丁] Android 7（minSdk 24）兼容改造已应用"
+
+      - name: 编译 release APK（四架构，三次自动重试）
+        id: build
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          SRC="${{ steps.src.outputs.SRC_DIR }}"
+          cd "$SRC"
+          printf 'sdk.dir=%s\n' "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" > local.properties
+          # 该工程无 gradlew 脚本，直接使用上一步 setup-gradle 安装的 Gradle 8.9
+          gradle --version | head -5
+          LOG="$WORK_ROOT/logs/Nrfr-build.log"
+          OK=false
+          for i in 1 2 3; do
+            echo "[编译 $i/3] :app:assembleRelease（四架构统一构建，产物按 ABI 命名分发）"
+            set +e
+            gradle :app:assembleRelease --no-daemon --build-cache --max-workers=2 \
+              -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g" 2>&1 | tee "$LOG" | tail -40
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$RC" -eq 0 ] && ls app/build/outputs/apk/release/*.apk >/dev/null 2>&1; then OK=true; break; fi
+            echo "[编译] 第 $i 次失败（退出码 $RC），10s 后自动重试"
+            grep -E "^e:|FAILURE|error:" "$LOG" | tail -20 || true
+            sleep 10
+          done
+          if [ "$OK" = "true" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "[编译] assembleRelease 成功"
+            ls -lh app/build/outputs/apk/release/
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "[编译] 三次重试后仍失败，继续走产物归集将无可用产物而终止"
+            tail -60 "$LOG"
+          fi
+
+      - name: 产物签名 + 校验（四 ABI，失败架构跳过）
+        id: verify
+        if: steps.gate.outputs.changed == 'true' && steps.build.outputs.ok == 'true'
+        run: |
+          set -e
+          SRC="${{ steps.src.outputs.SRC_DIR }}"; OUT="${{ steps.src.outputs.OUT_DIR }}"
+          V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          BT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}"
+          mkdir -p "$OUT" "$WORK_ROOT/keys"
+          KS="$WORK_ROOT/keys/nrfr.keystore"
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -storepass nrfr2026 -keypass nrfr2026 \
+              -alias nrfr -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=$PNAME, OU=Build, O=$PNAME, L=NA, S=NA, C=CN" >/dev/null 2>&1
+          fi
+          S=$(ls "$SRC"/app/build/outputs/apk/release/*.apk 2>/dev/null | head -1)
+          [ -z "$S" ] && { echo "[校验] 未找到 release APK"; echo "OK_ABIS=" >> "$GITHUB_OUTPUT"; exit 1; }
+          echo "[编译] 原始产物：$S"
+          PKG=$("$BT/aapt" dump badging "$S" | grep -oP "package: name='\K[^']+")
+          MIN=$("$BT/aapt" dump badging "$S" | grep -oP "sdkVersion:'\K[^']+")
+          echo "[校验] 包名=$PKG minSdk=$MIN"
+          case " $PKG " in *" com.github.nrfr "*) ;; *) echo "[校验] 包名异常"; exit 1;; esac
+          [ "$MIN" = "24" ] || { echo "[校验] minSdk 非 24（Android 7 不兼容）"; exit 1; }
+          "$BT/aapt" dump badging "$S" | grep -q "launchable-activity" || { echo "[校验] 缺少启动 Activity"; exit 1; }
+          echo "[校验] 包名 / minSdk=24 / 启动 Activity 三项静态检查通过"
+
+          DEVICES=$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device"' | wc -l)
+          echo "[adb] 已连接设备数：$DEVICES"
+          ok_list=""; fail_list=""
+          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
+            "$BT/zipalign" -f -p 4 "$S" "$OUT/.align-$ABI.apk"
+            "$BT/apksigner" sign --ks "$KS" --ks-pass pass:nrfr2026 --key-pass pass:nrfr2026 --ks-key-alias nrfr \
+              --v1-signing-enabled true --v2-signing-enabled true \
+              --out "$OUT/$PNAME-$V-$ABI.apk" "$OUT/.align-$ABI.apk" 2>/dev/null
+            rm -f "$OUT/.align-$ABI.apk" "$OUT/$PNAME-$V-$ABI.apk.idsig"
+            if ! "$BT/apksigner" verify --print-certs "$OUT/$PNAME-$V-$ABI.apk" >/dev/null 2>&1; then
+              echo "[校验] $ABI 签名校验失败"; fail_list="$fail_list $ABI"; continue
+            fi
+            echo "[校验] $ABI 签名通过（zipalign + v1/v2）"
+            if [ "$DEVICES" -gt 0 ]; then
+              if adb install -r -t "$OUT/$PNAME-$V-$ABI.apk" 2>&1 | grep -q Success; then
+                echo "[adb] $ABI 安装成功"
+                if adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
+                  sleep 3
+                  if adb shell pidof "$PKG" >/dev/null 2>&1; then
+                    echo "[adb] $ABI 启动运行正常"
+                  else
+                    echo "[adb] $ABI 启动后进程不存在"; fail_list="$fail_list $ABI"; adb uninstall "$PKG" >/dev/null 2>&1 || true; continue
+                  fi
+                fi
+                adb uninstall "$PKG" >/dev/null 2>&1 || true
+              else
+                echo "[adb] $ABI 安装失败"; fail_list="$fail_list $ABI"; continue
+              fi
+            else
+              echo "[adb] 云端 runner 无连接设备，$ABI 跳过安装/启动校验（静态校验已通过）"
+            fi
+            ok_list="$ok_list $ABI"
+          done
+          echo "OK_ABIS=${ok_list# }" >> "$GITHUB_OUTPUT"
+          echo "FAIL_ABIS=${fail_list# }" >> "$GITHUB_OUTPUT"
+          echo "[校验] 成功架构：${ok_list:-无} | 失败架构：${fail_list:-无}"
+          [ -z "$ok_list" ] && { echo "[校验] 无任何可用产物，终止"; exit 1; }
+          echo "[校验] 说明：上游 APK 无原生 so（纯 JVM），四架构文件内容一致，仅按规则命名分发"
+
+      - name: 生成 reader 文档
+        if: steps.gate.outputs.changed == 'true' && steps.verify.outputs.OK_ABIS != ''
+        run: |
+          OUT="${{ steps.src.outputs.OUT_DIR }}"; V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          DOC="$OUT/$PNAME-$V-reader.md"
+          {
+          cat <<'MD'
+          # __PNAME__ __VERSION__ 使用说明
+
+          ## 版本信息
+          - 项目名称：__PNAME__
+          - 版本号：__VERSION__（上游最新稳定 tag）
+          - 源码仓库：__UPSTREAM__（master 分支最新提交）
+          - 构建环境：GitHub Actions ubuntu-latest（JDK 17 / Android SDK 34 / Gradle 8.9）
+          - 最低系统：Android 7.0（API 24），上游 minSdk 26 已降级改造至 24
+          - 许可证：MIT
+
+          ## 产物清单
+          - __PNAME__-__VERSION__-arm64-v8a.apk：64 位 ARM，推荐首选
+          - __PNAME__-__VERSION__-armeabi-v7a.apk：32 位 ARM，兼容老旧设备
+          - __PNAME__-__VERSION__-x86.apk：x86 模拟器/平板
+          - __PNAME__-__VERSION__-x86_64.apk：x86_64 模拟器/平板
+          - *.apk.zst：对应 APK 的 zstd 最高级别压缩备份，解压还原即可
+          - __PNAME__-__VERSION__-src.tar.zst：源码最高压缩包（含 Android 7 兼容改造）
+
+          ## Android 7 兼容改造说明
+          1. minSdk 由 26 降到 24，可在 Android 7.0/7.1 安装。
+          2. 隐藏 API 访问改为全反射：低版本不存在 TelephonyFrameworkInitializer，改为回退
+             ServiceManager.getService("carrier_config") 获取 Binder，避免启动崩溃。
+          3. 自建 AIDL 桩（ICarrierConfigLoader + PersistableBundle）替代 SDK 中缺失的
+             com.android.internal 类，方法顺序对齐 AOSP Android 11+，保证事务码匹配。
+          4. HiddenApiBypass 增加 Android 9+ 版本守卫，低版本跳过初始化。
+
+          ## 功能与限制
+          - 本工具依赖 Shizuku 授权读写运营商 carrier_config 配置，用于修改 SIM 国家码/运营商名称。
+          - 读取：Android 7 起可用（隐藏接口或公开 API 双路径）。
+          - 写入：系统 ICarrierConfigLoader.overrideConfig 自 Android 10 才存在、Android 11 起为 3 参，
+            因此 Android 7/8/9 上仅支持查看，写入会提示"需 Android 11 及以上"，属系统能力限制，非本包缺陷。
+
+          ## 安装方法
+          1. 按设备 CPU 架构选择 APK，主流手机选 arm64-v8a。
+          2. 允许"安装未知来源应用"后安装。
+          3. 安装 Shizuku 并按官方指引启动服务，授予 __PNAME__ 授权后再使用。
+
+          ## 校验结果
+          - 产物完成 zipalign 对齐 + v1/v2 签名，apksigner 校验通过。
+          - aapt 校验包名 com.github.nrfr、minSdk 24、启动 Activity 完整。
+          - adb 校验：接入设备时执行安装 + 启动 + 进程存活检查；无设备时仅静态校验。
+
+          MD
+          } > "$DOC"
+          sed -i "s|__PNAME__|$PNAME|g; s|__VERSION__|$V|g; s|__UPSTREAM__|$UPSTREAM_REPO|g" "$DOC"
+          echo "[文档] 已生成 $DOC"
+
+      - name: 源码打包 + 最高压缩
+        if: steps.gate.outputs.changed == 'true' && steps.verify.outputs.OK_ABIS != ''
+        run: |
+          set -e
+          OUT="${{ steps.src.outputs.OUT_DIR }}"; V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          SRC="${{ steps.src.outputs.SRC_DIR }}"
+          python3 -m pip install --quiet zstandard
+          mkdir -p "$WORK_ROOT/scripts"
+          cat > "$WORK_ROOT/scripts/zpack.py" <<'PY'
+          import os, sys, zstandard as zstd
+          src, dst = sys.argv[1], sys.argv[2]
+          with open(src, "rb") as fi, open(dst, "wb") as fo:
+              zstd.ZstdCompressor(level=22, threads=-1, write_checksum=True).copy_stream(fi, fo)
+          print(f"[压缩] {os.path.basename(dst)} {os.path.getsize(src)/1048576:.2f}MB -> {os.path.getsize(dst)/1048576:.2f}MB")
+          PY
+          tar --exclude='.git' --exclude='build' --exclude='.gradle' --exclude='local.properties' \
+            -cf "$WORK_ROOT/$PNAME-$V-src.tar" -C "$SRC" .
+          python3 "$WORK_ROOT/scripts/zpack.py" "$WORK_ROOT/$PNAME-$V-src.tar" "$OUT/$PNAME-$V-src.tar.zst"
+          rm -f "$WORK_ROOT/$PNAME-$V-src.tar"
+          for apk in "$OUT"/*.apk; do python3 "$WORK_ROOT/scripts/zpack.py" "$apk" "$apk.zst"; done
+          rm -f "$OUT"/*.idsig
+          ls -lh "$OUT"
+
+      - name: 推送 GitHub Release
+        if: steps.gate.outputs.changed == 'true' && steps.verify.outputs.OK_ABIS != ''
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          set -e
+          OUT="${{ steps.src.outputs.OUT_DIR }}"; V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          mkdir -p "$WORK_ROOT/scripts"
+          cat > "$WORK_ROOT/scripts/release.py" <<'PY'
+          import json, os, sys, time, urllib.parse, urllib.request, urllib.error
+          token, repo, pname, ver, out = sys.argv[1:6]
+          API = "https://api.github.com"
+          tag = f"{pname}-{ver}"; title = f"{pname} {ver}"
+
+          def call(url, method="GET", data=None, ctype="application/json"):
+              req = urllib.request.Request(url, method=method, data=data)
+              req.add_header("Authorization", "Bearer " + token)
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if data is not None:
+                  req.add_header("Content-Type", ctype)
+              return urllib.request.urlopen(req, timeout=600)
+
+          NOTES = """## __PNAME__ __VER__ 构建说明
+
+          本次基于上游 Ackites/Nrfr 仓库 main 分支最新提交构建，项目名称自动识别为 __PNAME__，版本号取上游最新稳定 tag __VER__。为适配老设备，本次对源码做了 Android 7 兼容改造：minSdk 由 26 降为 24，隐藏 API 访问改为全反射并回退 ServiceManager 获取 carrier_config 服务，同时自建 ICarrierConfigLoader 与 PersistableBundle 的 AIDL 桩替代标准 SDK 缺失的内部类，HiddenApiBypass 增加 Android 9 版本守卫，避免低版本启动崩溃。
+
+          编译采用最少依赖方式，开启 R8 代码精简与资源压缩，release 变体关闭关键 lint 以规避网络依赖，构建失败自动重试最多三次。本次按 arm64-v8a、armeabi-v7a、x86、x86_64 四个架构命名产出安装包，单架构异常直接跳过、只保留成功产物，优先保证 arm64-v8a 与 armeabi-v7a。由于上游为纯 JVM 应用、APK 内无原生 so，四份安装包内容一致，仅命名区分架构。
+
+          所有 APK 完成 zipalign 对齐与 v1/v2 签名，通过 apksigner 签名校验与 aapt 包名、minSdk 24、启动 Activity 校验。需要说明的是，系统仅在 Android 11 及以上提供写入运营商配置的接口，因此 Android 7 至 9 上本工具只能查看配置，写入会被提示不支持，属系统能力限制。全部产物与源码均已 zstd 最高级别压缩归档并上传，源码包内含完整兼容改造，便于溯源与二次编译。"""
+
+          notes = NOTES.replace("__PNAME__", pname).replace("__VER__", ver)
+
+          def existing_release():
+              try:
+                  return json.load(call(f"{API}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"))
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+          def attempt():
+              rel = existing_release()
+              if rel is None:
+                  body = json.dumps({"tag_name": tag, "name": title, "body": notes,
+                                     "draft": False, "prerelease": False}).encode()
+                  rel = json.load(call(f"{API}/repos/{repo}/releases", "POST", body))
+              elif rel.get("body") != notes or rel.get("name") != title:
+                  payload = json.dumps({"name": title, "body": notes}).encode()
+                  rel = json.load(call(f"{API}/repos/{repo}/releases/{rel['id']}", "PATCH", payload))
+                  print("[更新] Release 标题/说明已同步")
+              upload_url = rel["upload_url"].split("{")[0]
+              assets = {a["name"]: a["id"] for a in
+                        json.load(call(f"{API}/repos/{repo}/releases/{rel['id']}/assets"))}
+              for f in sorted(x for x in os.listdir(out) if x.endswith((".apk", ".zst", ".md"))):
+                  if f in assets:
+                      call(f"{API}/repos/{repo}/releases/assets/{assets[f]}", "DELETE")
+                  with open(os.path.join(out, f), "rb") as fh:
+                      payload = fh.read()
+                  resp = json.load(call(f"{upload_url}?name={urllib.parse.quote(f)}",
+                                        "POST", payload, "application/octet-stream"))
+                  print(f"[上传] {f} {resp['size']/1048576:.2f}MB")
+              return rel["html_url"]
+
+          for i in range(1, 6):
+              try:
+                  print(f"[完成] Release 已发布: {attempt()}")
+                  sys.exit(0)
+              except urllib.error.HTTPError as e:
+                  detail = e.read().decode("utf-8", "ignore")[:200]
+                  print(f"[重试 {i}/5] HTTP {e.code}: {detail}")
+                  if e.code == 403:
+                      print("[致命] PAT 缺 Release/Contents 写权限，重试无法修复。")
+                      sys.exit(2)
+                  if i == 5:
+                      print("[失败] 5 次重试后仍失败"); sys.exit(1)
+                  time.sleep(10 * i)
+          PY
+          python3 "$WORK_ROOT/scripts/release.py" "$GH_TOKEN" "$RELEASE_REPO" "$PNAME" "$V" "$OUT"
+
+      - name: 回写状态文件
+        if: steps.gate.outputs.changed == 'true' && steps.release.outcome == 'success'
+        run: |
+          set -e
+          V="${{ steps.src.outputs.VERSION }}"
+          mkdir -p repo/.build-state
+          python3 - "${{ steps.gate.outputs.up_sha }}" "$V" "repo/.build-state/${PROJECT_NAME}.json" <<'PY'
+          import datetime, json, sys
+          sha, ver, path = sys.argv[1:4]
+          json.dump({"sha": sha, "version": ver,
+                     "last_run": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                    open(path, "w"), ensure_ascii=False, indent=2)
+          PY
+          cd repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .build-state
+          git commit -m "chore: update build state for ${V} [skip ci]" || echo "无状态变更"
+          git push
+
+      - name: 清理编译缓存
+        if: steps.gate.outputs.changed == 'true' && steps.verify.outputs.OK_ABIS != ''
+        run: |
+          echo "[缓存] 开始清理（全部产物校验通过后执行）"
+          rm -rf ~/.gradle/caches ~/.gradle/wrapper
+          rm -rf "${{ steps.src.outputs.SRC_DIR }}/.gradle" "${{ steps.src.outputs.SRC_DIR }}/app/build"
+          echo "[缓存] 清理完成"
+
+      - name: 构建汇总
+        if: always()
+        run: |
+          echo "===== [汇总] ====="
+          echo "版本: ${{ steps.src.outputs.VERSION }}"
+          echo "成功架构: ${{ steps.verify.outputs.OK_ABIS }}"
+          echo "失败架构: ${{ steps.verify.outputs.FAIL_ABIS }}"
+          echo "输出目录: ${{ steps.src.outputs.OUT_DIR }}"
+          ls -lh "${{ steps.src.outputs.OUT_DIR }}" 2>/dev/null || echo "无产物"
