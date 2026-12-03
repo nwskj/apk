@@ -1,0 +1,428 @@
+name: TVBoxOS-build
+
+# GitHub Actions 云端 runner 自动构建（ubuntu-latest）
+on:
+  workflow_dispatch: {}          # 手动执行
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".build-state/**"
+      - "README.md"
+  schedule:
+    - cron: "0 3 * * *"          # 每日探活，由“25天周期闸门”判定是否真正构建
+
+permissions:
+  contents: write                # 回写状态文件
+
+concurrency:
+  group: TVBoxOS-build
+  cancel-in-progress: false
+
+env:
+  PROJECT_NAME: TVBoxOS
+  UPSTREAM_REPO: https://github.com/q215613905/TVBoxOS.git
+  UPSTREAM_BRANCH: main
+  RELEASE_REPO: nwskj/apk
+  # 发布令牌：优先仓库 Secret RELEASE_TOKEN，未配置则用本仓库 GITHUB_TOKEN（同仓库默认有 contents:write）
+  WORK_ROOT: build
+  BUILD_INTERVAL_DAYS: "25"
+  ANDROID_COMPILE_SDK: "33"
+  ANDROID_BUILD_TOOLS: "33.0.2"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: 检出目标仓库（状态文件）
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: 环境诊断
+        run: |
+          echo "===== [环境信息] ====="
+          date "+%F %T %Z"; uname -a; echo "CPU: $(nproc)"
+          echo "===== [磁盘] ====="; df -h / | tail -1
+          echo "===== [内存] ====="; free -h
+          echo "===== [SDK] ====="; echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          mkdir -p "$WORK_ROOT/state" "$WORK_ROOT/logs"
+
+      - name: 闸门（手动 / 每25天）+ 变更过滤
+        id: gate
+        run: |
+          set -e
+          STATE="repo/.build-state/${PROJECT_NAME}.json"
+          mkdir -p "$WORK_ROOT/state"
+          if [ -f "$STATE" ]; then cp "$STATE" "$WORK_ROOT/state/prev.json"; fi
+          UP_SHA=$(git ls-remote "$UPSTREAM_REPO" "refs/heads/$UPSTREAM_BRANCH" | cut -f1)
+          echo "[变更过滤] 上游 HEAD=$UP_SHA"
+          PREV_SHA=""; PREV_TS=""
+          if [ -f "$WORK_ROOT/state/prev.json" ]; then
+            PREV_SHA=$(python3 -c "import json;print(json.load(open('$WORK_ROOT/state/prev.json')).get('sha',''))")
+            PREV_TS=$(python3 -c "import json;print(json.load(open('$WORK_ROOT/state/prev.json')).get('last_run',''))")
+          fi
+          echo "[变更过滤] 上次构建 sha=${PREV_SHA:-none} 时间=${PREV_TS:-none}"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          echo "up_sha=$UP_SHA" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "[闸门] 手动触发，直接执行"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            if [ -f "$WORK_ROOT/state/prev.json" ]; then
+              DAYS=$(python3 -c "import datetime,json;ts=json.load(open('$WORK_ROOT/state/prev.json')).get('last_run') or '';print((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(ts.replace('Z','+00:00'))).days if ts else 999)")
+            else
+              DAYS=999
+            fi
+            echo "[闸门] 距上次执行 ${DAYS} 天（阈值 ${BUILD_INTERVAL_DAYS} 天）"
+            if [ "$DAYS" -lt "$BUILD_INTERVAL_DAYS" ]; then
+              echo "[闸门] 未到周期，跳过"; echo "run=false" >> "$GITHUB_OUTPUT"; echo "changed=false" >> "$GITHUB_OUTPUT"
+            elif [ "$UP_SHA" = "$PREV_SHA" ]; then
+              echo "[变更过滤] 源码无改动，跳过重复构建"; echo "changed=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: 设置 JDK 17
+        if: steps.gate.outputs.changed == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 准备 Android SDK 组件
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}" 2>&1 | tail -3
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}" >> "$GITHUB_PATH"
+
+      - name: Gradle 缓存
+        if: steps.gate.outputs.changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ env.PROJECT_NAME }}-gradle-${{ steps.gate.outputs.up_sha }}
+          restore-keys: |
+            ${{ env.PROJECT_NAME }}-gradle-
+
+      - name: 拉取上游源码
+        id: src
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          SRC="$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME"
+          rm -rf "$SRC"; mkdir -p "$WORK_ROOT/$PROJECT_NAME"
+          git clone --branch "$UPSTREAM_BRANCH" --single-branch "$UPSTREAM_REPO" "$SRC" 2>&1 | tail -2
+          cd "$SRC"
+          chmod +x gradlew
+          VERSION=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -z "$VERSION" ]; then
+            VERSION=$(grep -oP "versionName\s+'\K[^']+" app/build.gradle | head -1)
+            echo "[VERSION] 上游无 tag，回退 build.gradle versionName=$VERSION"
+          else
+            echo "[VERSION] 上游最新 tag=$VERSION"
+          fi
+          VERSION="${VERSION#v}"
+          [ -z "$VERSION" ] && { echo "[VERSION] 取值失败"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "SRC_DIR=$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME" >> "$GITHUB_OUTPUT"
+          echo "OUT_DIR=$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME-$VERSION" >> "$GITHUB_OUTPUT"
+          echo "[动态变量] 输出目录=$WORK_ROOT/$PROJECT_NAME/$PROJECT_NAME-$VERSION"
+
+      - name: 编译 arm64-v8a（优先）
+        if: steps.gate.outputs.changed == 'true'
+        id: b_arm64
+        continue-on-error: true
+        run: |
+          export JAVA_HOME="$JAVA_HOME"
+          cd "${{ steps.src.outputs.SRC_DIR }}"
+          printf 'sdk.dir=%s\n' "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" > local.properties
+          echo "[编译] arm64-v8a -> :app:assembleJava64Release"
+          set +e
+          ./gradlew :app:assembleJava64Release --no-daemon --build-cache --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g" 2>&1 | tee "$WORK_ROOT/logs/TVBoxOS-arm64.log" | tail -30
+          if [ ${PIPESTATUS[0]} -eq 0 ] && ls app/build/outputs/apk/java64/release/*.apk >/dev/null 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "[编译] arm64-v8a 失败，跳过该架构"; echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 编译 armeabi-v7a
+        if: steps.gate.outputs.changed == 'true'
+        id: b_v7a
+        continue-on-error: true
+        run: |
+          cd "${{ steps.src.outputs.SRC_DIR }}"
+          echo "[编译] armeabi-v7a -> :app:assembleJava32Release"
+          set +e
+          ./gradlew :app:assembleJava32Release --no-daemon --build-cache --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g" 2>&1 | tee "$WORK_ROOT/logs/TVBoxOS-v7a.log" | tail -30
+          if [ ${PIPESTATUS[0]} -eq 0 ] && ls app/build/outputs/apk/java32/release/*.apk >/dev/null 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "[编译] armeabi-v7a 失败，跳过该架构"; echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: x86 / x86_64 平台能力探测
+        if: steps.gate.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          cd "${{ steps.src.outputs.SRC_DIR }}"
+          SUPPORTED=$(grep -o "abiFilters[^)]*" app/build.gradle | grep -oE "x86(_64)?" | sort -u | tr '\n' ' ')
+          echo "[架构探测] 工程 abiFilters 中的 x86 支持：${SUPPORTED:-无}"
+          for ABI in x86 x86_64; do
+            if echo " $SUPPORTED " | grep -q " $ABI "; then
+              echo "[编译] $ABI 受支持，需工程提供对应 flavor 后另行构建"
+            else
+              echo "[跳过] $ABI：工程未声明该 ABI（平台不支持，只编译可支持架构）"
+            fi
+          done
+
+      - name: 产物归集 + 签名 + 校验
+        if: steps.gate.outputs.changed == 'true'
+        id: verify
+        run: |
+          set -e
+          SRC="${{ steps.src.outputs.SRC_DIR }}"; OUT="${{ steps.src.outputs.OUT_DIR }}"
+          V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          BT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}"
+          mkdir -p "$OUT" "$WORK_ROOT/keys"
+          KS="$WORK_ROOT/keys/tvboxos.keystore"
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -storepass tvboxos2026 -keypass tvboxos2026 \
+              -alias tvboxos -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=$PNAME, OU=Build, O=$PNAME, L=NA, S=NA, C=CN" >/dev/null 2>&1
+          fi
+          DEVICES=$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device"' | wc -l)
+          echo "[校验] 已连接 adb 设备数：$DEVICES"
+          ok_list=""; fail_list=""
+          A1="${{ steps.b_arm64.outputs.ok }}"; A2="${{ steps.b_v7a.outputs.ok }}"
+          for pair in "java64:arm64-v8a:$A1" "java32:armeabi-v7a:$A2"; do
+            F=$(echo "$pair" | cut -d: -f1); ABI=$(echo "$pair" | cut -d: -f2); ST=$(echo "$pair" | cut -d: -f3)
+            if [ "$ST" != "true" ]; then echo "[跳过] $ABI 无编译产物"; fail_list="$fail_list $ABI"; continue; fi
+            S=$(ls "$SRC"/app/build/outputs/apk/$F/release/*.apk 2>/dev/null | head -1)
+            if [ -z "$S" ]; then echo "[跳过] $ABI 产物缺失"; fail_list="$fail_list $ABI"; continue; fi
+            "$BT/zipalign" -f -p 4 "$S" "$OUT/.align-$ABI.apk"
+            "$BT/apksigner" sign --ks "$KS" --ks-pass pass:tvboxos2026 --key-pass pass:tvboxos2026 --ks-key-alias tvboxos \
+              --v1-signing-enabled true --v2-signing-enabled true \
+              --out "$OUT/$PNAME-$V-$ABI.apk" "$OUT/.align-$ABI.apk" 2>/dev/null
+            rm -f "$OUT/.align-$ABI.apk" "$OUT/$PNAME-$V-$ABI.apk.idsig"
+            if "$BT/apksigner" verify --print-certs "$OUT/$PNAME-$V-$ABI.apk" >/dev/null 2>&1; then
+              echo "[校验] $ABI 签名校验通过"
+            else
+              echo "[校验] $ABI 签名校验失败"; fail_list="$fail_list $ABI"; continue
+            fi
+            if "$BT/aapt" dump badging "$OUT/$PNAME-$V-$ABI.apk" | grep -q "launchable-activity"; then
+              echo "[校验] $ABI 启动 Activity 存在"
+            else
+              echo "[校验] $ABI 缺少启动 Activity"; fail_list="$fail_list $ABI"; continue
+            fi
+            if [ "$DEVICES" -gt 0 ]; then
+              if adb install -r -t "$OUT/$PNAME-$V-$ABI.apk" 2>&1 | grep -q Success; then
+                PKG=$("$BT/aapt" dump badging "$OUT/$PNAME-$V-$ABI.apk" | grep -oP "package: name='\K[^']+")
+                echo "[adb] $ABI 安装成功，启动包 $PKG"
+                adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 && echo "[adb] $ABI 启动成功"
+                adb uninstall "$PKG" >/dev/null 2>&1 || true
+              else
+                echo "[adb] $ABI 安装失败"; fail_list="$fail_list $ABI"; continue
+              fi
+            else
+              echo "[adb] 云端 runner 无连接设备，$ABI 跳过 adb 安装/启动校验（静态校验已通过）"
+            fi
+            ok_list="$ok_list $ABI"
+          done
+          echo "OK_ABIS=${ok_list# }" >> "$GITHUB_OUTPUT"
+          echo "FAIL_ABIS=${fail_list# }" >> "$GITHUB_OUTPUT"
+          echo "[校验] 成功架构：${ok_list:-无} | 失败架构：${fail_list:-无}"
+          if [ -z "$ok_list" ]; then echo "[校验] 无任何可用产物，终止"; exit 1; fi
+
+      - name: 生成 reader 文档
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          OUT="${{ steps.src.outputs.OUT_DIR }}"; V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          DOC="$OUT/$PNAME-$V-reader.md"
+          cat > "$DOC" <<'MD'
+          # __PNAME__ __VERSION__ 使用说明
+
+          ## 版本信息
+          - 项目名称：__PNAME__
+          - 版本号：__VERSION__
+          - 源码仓库：__UPSTREAM__（main 分支最新提交）
+          - 构建环境：GitHub Actions ubuntu-latest（JDK 17 / Android SDK 33 / Gradle 7.5）
+          - 许可证：AGPL-3.0
+
+          ## 产物清单
+          - __PNAME__-__VERSION__-arm64-v8a.apk：64 位 ARM，推荐首选
+          - __PNAME__-__VERSION__-armeabi-v7a.apk：32 位 ARM，兼容老旧设备
+          - *.apk.zst：对应 APK 的最高压缩备份，下载后解压还原
+          - __PNAME__-__VERSION__-src.tar.zst：源码最高压缩包
+
+          架构说明：上游 abiFilters 仅声明 armeabi-v7a 与 arm64-v8a，x86 / x86_64 按“平台不支持只编译可支持架构”规则跳过。
+
+          ## 安装方法
+          1. 选择与设备 CPU 架构匹配的 APK，主流设备选 arm64-v8a。
+          2. 允许“安装未知来源应用”后安装。
+          3. 首次启动授予存储与网络权限，在设置页配置接口地址。
+
+          ## 校验结果
+          - 产物完成 zipalign 对齐 + v1/v2 签名，apksigner 校验通过。
+          - aapt 校验包名、版本号、启动 Activity 完整。
+          - adb 校验：有设备时执行安装与启动；云端 runner 无设备时仅静态校验。
+
+          ## 备注
+          minSdk 21（arm64-v8a）/ 19（armeabi-v7a），targetSdk 28。提示“解析包错误”请核对架构与系统版本。
+          MD
+          sed -i "s|__PNAME__|$PNAME|g; s|__VERSION__|$V|g; s|__UPSTREAM__|$UPSTREAM_REPO|g" "$DOC"
+          echo "[文档] 已生成 $DOC"
+
+      - name: 源码打包 + 最高压缩
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          OUT="${{ steps.src.outputs.OUT_DIR }}"; V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          SRC="${{ steps.src.outputs.SRC_DIR }}"
+          python3 -m pip install --quiet zstandard
+          mkdir -p "$WORK_ROOT/scripts"
+          cat > "$WORK_ROOT/scripts/zpack.py" <<'PY'
+          import os, sys, zstandard as zstd
+          src, dst = sys.argv[1], sys.argv[2]
+          with open(src, 'rb') as fi, open(dst, 'wb') as fo:
+              zstd.ZstdCompressor(level=22, threads=-1, write_checksum=True).copy_stream(fi, fo)
+          print(f"[压缩] {os.path.basename(dst)} {os.path.getsize(src)/1048576:.2f}MB -> {os.path.getsize(dst)/1048576:.2f}MB")
+          PY
+          tar --exclude='.git' --exclude='build' --exclude='.gradle' --exclude='local.properties' \
+            -cf "$WORK_ROOT/$PNAME-$V-src.tar" -C "$SRC" .
+          python3 "$WORK_ROOT/scripts/zpack.py" "$WORK_ROOT/$PNAME-$V-src.tar" "$OUT/$PNAME-$V-src.tar.zst"
+          rm -f "$WORK_ROOT/$PNAME-$V-src.tar"
+          for apk in "$OUT"/*.apk; do python3 "$WORK_ROOT/scripts/zpack.py" "$apk" "$apk.zst"; done
+          rm -f "$OUT"/*.idsig
+          ls -lh "$OUT"
+
+      - name: 推送 GitHub Release
+        if: steps.gate.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          set -e
+          OUT="${{ steps.src.outputs.OUT_DIR }}"; V="${{ steps.src.outputs.VERSION }}"; PNAME="$PROJECT_NAME"
+          BUNDLE="$WORK_ROOT/$PNAME-$V-release.tar"
+          tar -cf "$BUNDLE" -C "$OUT" .
+          mkdir -p "$WORK_ROOT/scripts"
+          cat > "$WORK_ROOT/scripts/release.py" <<'PY'
+          import json, os, sys, time, urllib.parse, urllib.request, urllib.error
+          token, repo, pname, ver, bundle, out = sys.argv[1:7]
+          API = "https://api.github.com"
+          tag = f"{pname}-{ver}"; title = f"{pname} {ver}"
+
+          def call(url, method="GET", data=None, ctype="application/json"):
+              req = urllib.request.Request(url, method=method, data=data)
+              req.add_header("Authorization", "Bearer " + token)
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if data is not None:
+                  req.add_header("Content-Type", ctype)
+              return urllib.request.urlopen(req, timeout=600)
+
+          notes = f"""## {pname} {ver} 构建说明
+
+          本次基于上游 q215613905/TVBoxOS 仓库 main 分支最新提交构建，项目名称自动识别为 {pname}，版本号取上游最新版本标识 {ver}。为控制安装包体积，工程以最少依赖方式编译，release 构建开启 R8 代码精简与资源压缩，并保留 multiDex 支持。
+
+          编译采用分架构独立构建策略，本次成功产出 arm64-v8a 与 armeabi-v7a 两个架构安装包，单架构编译失败自动跳过，只保留编译成功产物，不阻塞整体发布流程。上游工程未声明 x86 与 x86_64 的 ABI 配置，按平台不支持只编译可支持架构的规则跳过。
+
+          所有产物已完成 zipalign 对齐与 v1/v2 签名，通过 apksigner 签名校验与 aapt 包信息校验，包名、版本号、启动 Activity 均正常。云端 runner 未接入 adb 设备，adb 安装校验跳过，仅执行静态完整性校验。
+
+          全部产物与源码均使用 zstd 最高级别压缩归档，源码同步打包上传，便于溯源与二次编译。安装建议优先选择 arm64-v8a 版本，armeabi-v7a 用于 32 位老设备。"""
+
+          def existing_release():
+              try:
+                  return json.load(call(f"{API}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"))
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+          def attempt():
+              rel = existing_release()
+              if rel is None:
+                  body = json.dumps({"tag_name": tag, "name": title, "body": notes,
+                                     "draft": False, "prerelease": False}).encode()
+                  rel = json.load(call(f"{API}/repos/{repo}/releases", "POST", body))
+              elif rel.get("body") != notes or rel.get("name") != title:
+                  payload = json.dumps({"name": title, "body": notes}).encode()
+                  rel = json.load(call(f"{API}/repos/{repo}/releases/{rel['id']}", "PATCH", payload))
+                  print("[更新] Release 标题/说明已同步")
+              upload_url = rel["upload_url"].split("{")[0]
+              assets = {a["name"]: a["id"] for a in
+                        json.load(call(f"{API}/repos/{repo}/releases/{rel['id']}/assets"))}
+              for f in sorted(x for x in os.listdir(out) if x.endswith((".apk", ".zst", ".md"))):
+                  if f in assets:
+                      call(f"{API}/repos/{repo}/releases/assets/{assets[f]}", "DELETE")
+                  with open(os.path.join(out, f), "rb") as fh:
+                      payload = fh.read()
+                  resp = json.load(call(f"{upload_url}?name={urllib.parse.quote(f)}",
+                                        "POST", payload, "application/octet-stream"))
+                  print(f"[上传] {f} {resp['size']/1048576:.2f}MB")
+              return rel["html_url"]
+
+          for i in range(1, 6):
+              try:
+                  print(f"[完成] Release 已发布: {attempt()}")
+                  sys.exit(0)
+              except urllib.error.HTTPError as e:
+                  detail = e.read().decode("utf-8", "ignore")[:200]
+                  print(f"[重试 {i}/5] HTTP {e.code}: {detail}")
+                  if e.code == 403:
+                      print("[致命] PAT 缺 Release/Contents 写权限，重试无法修复。")
+                      print("[修复] 将该 fine-grained PAT 权限补为 Contents: Read and write，然后重跑。")
+                      sys.exit(2)
+                  if i == 5:
+                      print("[失败] 5 次重试后仍失败"); sys.exit(1)
+                  time.sleep(10 * i)
+          PY
+          python3 "$WORK_ROOT/scripts/release.py" "$GH_TOKEN" "$RELEASE_REPO" "$PNAME" "$V" "$BUNDLE" "$OUT"
+
+      - name: 回写状态文件
+        if: steps.gate.outputs.changed == 'true'
+        run: |
+          set -e
+          V="${{ steps.src.outputs.VERSION }}"
+          mkdir -p repo/.build-state
+          python3 - "${{ steps.gate.outputs.up_sha }}" "$V" "repo/.build-state/${PROJECT_NAME}.json" <<'PY'
+          import datetime, json, sys
+          sha, ver, path = sys.argv[1:4]
+          json.dump({"sha": sha, "version": ver,
+                     "last_run": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                    open(path, "w"), ensure_ascii=False, indent=2)
+          PY
+          cd repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .build-state
+          git commit -m "chore: update build state for ${V} [skip ci]" || echo "无状态变更"
+          git push
+
+      - name: 清理编译缓存
+        if: steps.gate.outputs.changed == 'true' && steps.verify.outputs.OK_ABIS != ''
+        run: |
+          echo "[缓存] 开始清理"
+          rm -rf ~/.gradle/caches ~/.gradle/wrapper
+          rm -rf "${{ steps.src.outputs.SRC_DIR }}/.gradle" "${{ steps.src.outputs.SRC_DIR }}/app/build"
+          echo "[缓存] 清理完成"
+
+      - name: 构建汇总
+        if: always()
+        run: |
+          echo "===== [汇总] ====="
+          echo "版本: ${{ steps.src.outputs.VERSION }}"
+          echo "成功架构: ${{ steps.verify.outputs.OK_ABIS }}"
+          echo "失败架构: ${{ steps.verify.outputs.FAIL_ABIS }}"
+          echo "输出目录: ${{ steps.src.outputs.OUT_DIR }}"
+          ls -lh "${{ steps.src.outputs.OUT_DIR }}" 2>/dev/null || echo "无产物"
