@@ -2,7 +2,12 @@ name: TVBoxOS-build
 
 # GitHub Actions 云端 runner 自动构建（ubuntu-latest）
 on:
-  workflow_dispatch: {}          # 手动执行
+  workflow_dispatch:             # 手动执行
+    inputs:
+      force:
+        description: 忽略变更过滤，强制重建
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths-ignore:
@@ -66,8 +71,16 @@ jobs:
           echo "run=true" >> "$GITHUB_OUTPUT"
           echo "up_sha=$UP_SHA" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "[闸门] 手动触发，直接执行"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "[闸门] 手动触发，跳过 25 天周期限制"
+            if [ "${{ inputs.force }}" = "true" ]; then
+              echo "[闸门] force=true，忽略变更过滤"
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            elif [ "$UP_SHA" = "$PREV_SHA" ]; then
+              echo "[变更过滤] 源码无改动，跳过重复构建（如需强建请勾选 force）"
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            fi
           else
             if [ -f "$WORK_ROOT/state/prev.json" ]; then
               DAYS=$(python3 -c "import datetime,json;ts=json.load(open('$WORK_ROOT/state/prev.json')).get('last_run') or '';print((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(ts.replace('Z','+00:00'))).days if ts else 999)")
